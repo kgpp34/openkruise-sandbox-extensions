@@ -1,0 +1,48 @@
+apiVersion: agents.kruise.io/v1alpha1
+kind: SandboxSet
+metadata:
+  name: desktop-chrome
+  namespace: sandbox-system
+spec:
+  replicas: 2
+  runtimes:
+    - name: agent-runtime
+  template:
+    metadata:
+      labels:
+        app: desktop-chrome
+    spec:
+      runtimeClassName: kata-dragonball
+      containers:
+        - name: sandbox
+          image: your-registry.example.com/sandbox/desktop-chrome:v1
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/desktop/entrypoint.sh"]
+          env:
+            - name: SCREEN_WIDTH
+              value: "1280"
+            - name: SCREEN_HEIGHT
+              value: "720"
+            - name: START_URL
+              value: "about:blank"
+          ports:
+            - name: novnc
+              containerPort: 6080
+            - name: desktop-api
+              containerPort: 8080
+            - name: cdp
+              containerPort: 9222
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"

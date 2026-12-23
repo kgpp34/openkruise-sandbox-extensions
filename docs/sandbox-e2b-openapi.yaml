@@ -1,0 +1,1315 @@
+openapi: 3.0.3
+info:
+  title: Sandbox E2B Protocol API
+  version: 1.0.0
+  description: |
+    AI Agent 沙箱平台标准 E2B 接口协议规范（面向平台层与 Agent 编排引擎接入）。
+    - 控制面（`https://api.{domain}`）：负责沙箱创建（含多 subPath CSI 持久化挂卷）、查询、续租、重连与销毁，鉴权使用 `X-API-Key`。
+    - 数据面（`https://49983-{sandboxID}.{domain}`）：负责沙箱内命令执行、PTY 交互、文件上传下载与目录管理，鉴权使用 `X-Access-Token`。
+    - 桌面控制面（`https://9000-{sandboxID}.{domain}`）：`desktop-chrome` 模板沙箱的视觉截屏与键鼠控制接口，鉴权使用 `X-Access-Token`。
+
+servers:
+  - url: https://api.{domain}
+    description: 沙箱控制面网关（E2B Control Plane）
+    variables:
+      domain:
+        default: sandbox.local
+  - url: https://49983-{sandboxID}.{domain}
+    description: 沙箱数据面网关（E2B envd：命令 / PTY / 文件）
+    variables:
+      sandboxID:
+        default: aol3jw6diaaba
+      domain:
+        default: sandbox.local
+  - url: https://9000-{sandboxID}.{domain}
+    description: 桌面沙箱控制网关（desktop-chrome）
+    variables:
+      sandboxID:
+        default: aol3jw6diaaba
+      domain:
+        default: sandbox.local
+
+tags:
+  - name: Sandbox Lifecycle
+    description: 沙箱生命周期管理（创建、列表、详情、续租、暂停、唤醒、重连、销毁）
+  - name: Snapshots
+    description: 沙箱快照管理（创建快照、查询快照列表、删除快照、从快照恢复/Fork 新沙箱）
+  - name: Metrics & Logs
+    description: 沙箱监控指标与日志查询
+  - name: Templates
+    description: 模板管理（查询模板列表、详情、删除自定义模板）
+  - name: Process & PTY
+    description: 沙箱内命令执行与交互式 PTY 控制（envd）
+  - name: Filesystem
+    description: 沙箱内文件上传下载与目录操作（envd）
+  - name: Desktop Control
+    description: desktop-chrome 模板沙箱图形桌面控制接口（9000 端口）
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: 平台分配的 API Key（格式 e2b_...）
+    EnvdTokenAuth:
+      type: apiKey
+      in: header
+      name: X-Access-Token
+      description: 创建或查询沙箱时返回的 envdAccessToken
+    EnvdUserBasicAuth:
+      type: http
+      scheme: basic
+      description: 沙箱内执行用户认证头（username=user，password 为空）
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        code:
+          type: integer
+          example: 400
+        message:
+          type: string
+          example: templateID is required
+
+    CsiVolumeMount:
+      type: object
+      description: |
+        动态 CSI 持久化存储挂载项。
+        调用 `POST /sandboxes` 时，将该对象数组 JSON 序列化为字符串，写入 `metadata["e2b.agents.kruise.io/csi-volume-config"]`。
+        单沙箱支持同时挂载多个 subPath（建议不超过 4 个）。
+      required:
+        - pvName
+        - mountPath
+      properties:
+        pvName:
+          type: string
+          description: 集群中已注册的 PersistentVolume 名称
+          example: pv-sandbox-jfs
+        subPath:
+          type: string
+          description: PV 下子目录路径（按项目/任务/Agent 隔离，不存在时自动创建，禁止包含 ..）
+          example: /runs/task-01/agents/coder
+        mountPath:
+          type: string
+          description: 沙箱容器内挂载目录，必须为 /workspace、/mnt/* 或 /data*，同一沙箱内不可重复
+          example: /workspace
+        readOnly:
+          type: boolean
+          default: false
+          description: 是否以只读模式挂载（公共规范、知识库等建议设为 true）
+          example: false
+
+    CreateSandboxRequest:
+      type: object
+      required:
+        - templateID
+      properties:
+        templateID:
+          type: string
+          description: 沙箱模板名称（如 dev-python、dev-python-jfs、desktop-chrome；挂卷需使用支持 CSI Sidecar 的模板）
+          example: dev-python-jfs
+        timeout:
+          type: integer
+          minimum: 60
+          maximum: 86400
+          default: 300
+          description: 沙箱初始存活时长（单位：秒），到期自动回收
+          example: 1800
+        envVars:
+          type: object
+          additionalProperties:
+            type: string
+          description: 注入到沙箱进程的环境变量键值对
+          example:
+            APP_ENV: prod
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+          description: |
+            自定义业务元数据（所有 value 必须为 string）。
+            动态挂载持久化工作空间时，传入键 `"e2b.agents.kruise.io/csi-volume-config"`，值为 `CsiVolumeMount[]` 的 JSON 字符串。
+          example:
+            task_id: task-20261218
+            agent: coder
+            e2b.agents.kruise.io/csi-volume-config: '[{"pvName":"pv-sandbox-jfs","subPath":"/runs/task-20261218/agents/coder","mountPath":"/workspace","readOnly":false},{"pvName":"pv-sandbox-jfs","subPath":"/runs/task-20261218/shared","mountPath":"/mnt/shared","readOnly":false},{"pvName":"pv-sandbox-jfs","subPath":"/runs/task-20261218/docs","mountPath":"/mnt/docs","readOnly":true}]'
+
+    SandboxInfo:
+      type: object
+      properties:
+        templateID:
+          type: string
+          example: dev-python-jfs
+        sandboxID:
+          type: string
+          example: aol3jw6diaaba
+        clientID:
+          type: string
+          example: ""
+        startedAt:
+          type: string
+          format: date-time
+          example: "2026-12-18T08:34:16Z"
+        endAt:
+          type: string
+          format: date-time
+          example: "2026-12-18T09:04:16Z"
+        envdVersion:
+          type: string
+          example: "0.2.10"
+        envdAccessToken:
+          type: string
+          description: 数据面（envd / 端口转发 / 桌面控制）访问凭据
+          example: "22586d...<token>"
+        domain:
+          type: string
+          example: sandbox.local
+        cpuCount:
+          type: integer
+          example: 2
+        memoryMB:
+          type: integer
+          example: 4096
+        diskSizeMB:
+          type: integer
+          example: 8192
+        alias:
+          type: string
+          example: ""
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+        state:
+          type: string
+          enum: [running, paused, stopped]
+          example: running
+
+    TimeoutRequest:
+      type: object
+      required:
+        - timeout
+      properties:
+        timeout:
+          type: integer
+          minimum: 60
+          maximum: 86400
+          description: 新的剩余存活秒数（从当前时刻起重新计算 endAt）
+          example: 1200
+
+    ProcessStartRequest:
+      type: object
+      required:
+        - process
+      properties:
+        process:
+          type: object
+          required:
+            - cmd
+          properties:
+            cmd:
+              type: string
+              example: /bin/sh
+            args:
+              type: array
+              items:
+                type: string
+              example: ["-lc", "echo hello"]
+            cwd:
+              type: string
+              default: /workspace
+              example: /workspace
+            envs:
+              type: object
+              additionalProperties:
+                type: string
+              example:
+                APP_ENV: prod
+        pty:
+          type: object
+          description: 传入时以交互式 PTY 模式运行
+          properties:
+            size:
+              type: object
+              properties:
+                cols:
+                  type: integer
+                  example: 120
+                rows:
+                  type: integer
+                  example: 32
+
+    FileEntry:
+      type: object
+      properties:
+        name:
+          type: string
+          example: app.py
+        type:
+          type: string
+          enum: [FILE_TYPE_FILE, FILE_TYPE_DIRECTORY]
+          example: FILE_TYPE_FILE
+        path:
+          type: string
+          example: /workspace/app.py
+        size:
+          type: string
+          example: "25"
+        mode:
+          type: integer
+          example: 420
+        permissions:
+          type: string
+          example: "-rw-r--r--"
+        owner:
+          type: string
+          example: user
+        group:
+          type: string
+          example: user
+
+    CreateSnapshotRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          description: 快照自定义名称或标签（可选，同名指向新版本）
+          example: task-01-v1
+        memory:
+          type: boolean
+          default: false
+          description: false 表示文件系统快照；true 表示含内存态快照（需底层运行时支持）
+        skipIfUnchanged:
+          type: boolean
+          default: false
+          description: 自上次快照无变化时是否直接复用上次 snapshotID
+
+    SnapshotInfo:
+      type: object
+      required: [snapshotID]
+      properties:
+        snapshotID:
+          type: string
+          example: snap_8f2c9a1e4b
+        names:
+          type: array
+          items:
+            type: string
+          example: ["task-01-v1"]
+
+    PauseSandboxRequest:
+      type: object
+      properties:
+        memory:
+          type: boolean
+          default: false
+          description: false 仅保留文件系统；true 尝试保留内存态
+        requireHealthyGuest:
+          type: boolean
+          default: false
+          description: 为 true 时若沙箱内 envd 不健康则返回 503
+
+    ResumeSandboxRequest:
+      type: object
+      required: [timeout]
+      properties:
+        timeout:
+          type: integer
+          minimum: 60
+          maximum: 86400
+          example: 1800
+        autoPause:
+          type: boolean
+          default: false
+
+    SandboxMetric:
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        timestampUnix:
+          type: integer
+        cpuCount:
+          type: integer
+        cpuUsedPct:
+          type: number
+        memUsed:
+          type: integer
+        memTotal:
+          type: integer
+        diskUsed:
+          type: integer
+        diskTotal:
+          type: integer
+
+    TemplateInfo:
+      type: object
+      properties:
+        templateID:
+          type: string
+          example: dev-python-jfs
+        aliases:
+          type: array
+          items:
+            type: string
+        cpuCount:
+          type: integer
+          example: 2
+        memoryMB:
+          type: integer
+          example: 4096
+        diskSizeMB:
+          type: integer
+          example: 8192
+
+paths:
+  # ==========================================================================
+  # 1. Sandbox Lifecycle（控制面：https://api.{domain}）
+  # ==========================================================================
+  /sandboxes:
+    post:
+      tags: [Sandbox Lifecycle]
+      summary: 创建沙箱（支持动态多 subPath CSI 挂载）
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSandboxRequest"
+      responses:
+        "201":
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxInfo"
+        "400":
+          description: 请求参数错误
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: 鉴权失败（X-API-Key 无效）
+
+  /v2/sandboxes:
+    get:
+      tags: [Sandbox Lifecycle]
+      summary: 查询运行中沙箱列表
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+          description: 单页最大返回条数
+        - name: nextToken
+          in: query
+          schema:
+            type: string
+          description: 分页游标
+      responses:
+        "200":
+          description: 沙箱列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SandboxInfo"
+
+  /sandboxes/{sandboxID}:
+    get:
+      tags: [Sandbox Lifecycle]
+      summary: 获取沙箱详情
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 沙箱详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxInfo"
+        "404":
+          description: 沙箱不存在
+    delete:
+      tags: [Sandbox Lifecycle]
+      summary: 销毁沙箱
+      description: 立即终止并释放沙箱实例。已挂载到 CSI 持久化存储卷的数据会保留。
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: 销毁成功
+
+  /sandboxes/{sandboxID}/timeout:
+    post:
+      tags: [Sandbox Lifecycle]
+      summary: 动态续租
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TimeoutRequest"
+      responses:
+        "204":
+          description: 续租成功
+
+  /sandboxes/{sandboxID}/connect:
+    post:
+      tags: [Sandbox Lifecycle]
+      summary: 重连沙箱（已暂停时自动唤醒）并续租
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TimeoutRequest"
+      responses:
+        "200":
+          description: 重连/唤醒成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxInfo"
+
+  /sandboxes/{sandboxID}/pause:
+    post:
+      tags: [Sandbox Lifecycle]
+      summary: 暂停沙箱
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PauseSandboxRequest"
+      responses:
+        "204":
+          description: 暂停成功
+        "503":
+          description: Guest envd 不健康（requireHealthyGuest=true）
+
+  /sandboxes/{sandboxID}/resume:
+    post:
+      tags: [Sandbox Lifecycle]
+      summary: 显式唤醒已暂停沙箱
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResumeSandboxRequest"
+      responses:
+        "201":
+          description: 唤醒成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxInfo"
+
+  # ==========================================================================
+  # 1.2 Snapshots（控制面：https://api.{domain}）
+  # ==========================================================================
+  /sandboxes/{sandboxID}/snapshots:
+    post:
+      tags: [Snapshots]
+      summary: 为运行中沙箱创建快照
+      description: 捕获当前沙箱的时间点快照并返回 snapshotID。之后可通过 `POST /sandboxes`（传入 `templateID=<snapshotID>`）并发克隆多个独立新沙箱。
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSnapshotRequest"
+      responses:
+        "201":
+          description: 快照创建成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotInfo"
+        "404":
+          description: 沙箱不存在
+        "409":
+          description: 沙箱非运行状态
+
+  /snapshots:
+    get:
+      tags: [Snapshots]
+      summary: 分页查询快照列表
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: query
+          schema:
+            type: string
+          description: 按源沙箱 ID 过滤
+        - name: name
+          in: query
+          schema:
+            type: string
+          description: 按快照名称过滤
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+        - name: nextToken
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 快照列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SnapshotInfo"
+
+  /snapshots/{snapshotID}:
+    delete:
+      tags: [Snapshots]
+      summary: 删除指定快照
+      description: 删除快照元数据及未被引用的存储块，不影响已从该快照克隆的新沙箱。
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: snapshotID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: 删除成功
+        "404":
+          description: 快照不存在
+
+  # ==========================================================================
+  # 1.3 Metrics, Logs & Templates（控制面：https://api.{domain}）
+  # ==========================================================================
+  /sandboxes/{sandboxID}/metrics:
+    get:
+      tags: [Metrics & Logs]
+      summary: 查询单个沙箱历史监控指标
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: start
+          in: query
+          schema:
+            type: integer
+        - name: end
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: 指标时间序列
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SandboxMetric"
+
+  /sandboxes/metrics:
+    get:
+      tags: [Metrics & Logs]
+      summary: 批量查询多个沙箱最新指标
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandbox_ids
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 逗号分隔的 sandboxID 列表
+      responses:
+        "200":
+          description: 最新指标映射
+
+  /sandboxes/{sandboxID}/logs:
+    get:
+      tags: [Metrics & Logs]
+      summary: 查询沙箱系统日志
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandboxID
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: start
+          in: query
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+      responses:
+        "200":
+          description: 日志列表
+
+  /templates:
+    get:
+      tags: [Templates]
+      summary: 查询可用模板列表
+      security:
+        - ApiKeyAuth: []
+      responses:
+        "200":
+          description: 模板列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TemplateInfo"
+
+  /templates/{templateID}:
+    get:
+      tags: [Templates]
+      summary: 查询单个模板详情
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: templateID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 模板详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplateInfo"
+    delete:
+      tags: [Templates]
+      summary: 删除自定义模板或快照
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: templateID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: 删除成功
+
+  # ==========================================================================
+  # 2. Process & PTY（数据面：https://49983-{sandboxID}.{domain}）
+  # ==========================================================================
+  /health:
+    get:
+      tags: [Process & PTY]
+      summary: envd 健康检查
+      security:
+        - EnvdTokenAuth: []
+      responses:
+        "204":
+          description: 就绪
+
+  /metrics:
+    get:
+      tags: [Process & PTY]
+      summary: envd 实时 CPU/内存指标
+      security:
+        - EnvdTokenAuth: []
+      responses:
+        "200":
+          description: 实时指标 JSON
+
+  /process.Process/List:
+    post:
+      tags: [Process & PTY]
+      summary: 查询沙箱内运行中进程列表
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: 进程列表
+
+  /process.Process/Connect:
+    post:
+      tags: [Process & PTY]
+      summary: 重新订阅运行中进程输出流（Connect 流式）
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/connect+json:
+            schema:
+              type: object
+              required: [process]
+              properties:
+                process:
+                  type: object
+                  required: [pid]
+                  properties:
+                    pid:
+                      type: integer
+                      example: 45
+      responses:
+        "200":
+          description: Connect 事件流
+
+  /process.Process/Start:
+    post:
+      tags: [Process & PTY]
+      summary: 执行命令或启动 PTY（Connect 流式协议）
+      description: 请求与响应均采用 Connect 流式帧（1 字节 flags + 4 字节大端长度 + JSON 载荷）。
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/connect+json:
+            schema:
+              $ref: "#/components/schemas/ProcessStartRequest"
+      responses:
+        "200":
+          description: Connect 事件流（start / data / end）
+
+  /process.Process/SendInput:
+    post:
+      tags: [Process & PTY]
+      summary: 向 PTY 发送标准输入
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [process, input]
+              properties:
+                process:
+                  type: object
+                  required: [pid]
+                  properties:
+                    pid:
+                      type: integer
+                      example: 45
+                input:
+                  type: object
+                  required: [pty]
+                  properties:
+                    pty:
+                      type: string
+                      format: byte
+                      description: Base64 编码字节流
+                      example: cHdkCg==
+      responses:
+        "200":
+          description: 发送成功
+
+  /process.Process/Update:
+    post:
+      tags: [Process & PTY]
+      summary: 调整 PTY 窗口尺寸
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [process, pty]
+              properties:
+                process:
+                  type: object
+                  required: [pid]
+                  properties:
+                    pid:
+                      type: integer
+                      example: 45
+                pty:
+                  type: object
+                  properties:
+                    size:
+                      type: object
+                      required: [cols, rows]
+                      properties:
+                        cols:
+                          type: integer
+                          example: 140
+                        rows:
+                          type: integer
+                          example: 40
+      responses:
+        "200":
+          description: 调整成功
+
+  /process.Process/SendSignal:
+    post:
+      tags: [Process & PTY]
+      summary: 向进程发送信号
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [process, signal]
+              properties:
+                process:
+                  type: object
+                  required: [pid]
+                  properties:
+                    pid:
+                      type: integer
+                      example: 45
+                signal:
+                  type: string
+                  enum: [SIGNAL_SIGTERM, SIGNAL_SIGKILL]
+                  example: SIGNAL_SIGKILL
+      responses:
+        "200":
+          description: 发送成功
+
+  # ==========================================================================
+  # 3. Filesystem（数据面：https://49983-{sandboxID}.{domain}）
+  # ==========================================================================
+  /files:
+    post:
+      tags: [Filesystem]
+      summary: 上传文件
+      security:
+        - EnvdTokenAuth: []
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+          example: /workspace/app.py
+        - name: username
+          in: query
+          schema:
+            type: string
+            default: user
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: 上传成功
+    get:
+      tags: [Filesystem]
+      summary: 下载文件
+      security:
+        - EnvdTokenAuth: []
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+          example: /workspace/app.py
+        - name: username
+          in: query
+          schema:
+            type: string
+            default: user
+      responses:
+        "200":
+          description: 文件二进制内容
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+
+  /filesystem.Filesystem/ListDir:
+    post:
+      tags: [Filesystem]
+      summary: 浏览目录
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  example: /workspace
+                depth:
+                  type: integer
+                  default: 1
+      responses:
+        "200":
+          description: 目录条目列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/FileEntry"
+
+  /filesystem.Filesystem/MakeDir:
+    post:
+      tags: [Filesystem]
+      summary: 创建目录
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  example: /workspace/demo
+      responses:
+        "200":
+          description: 创建成功
+
+  /filesystem.Filesystem/Stat:
+    post:
+      tags: [Filesystem]
+      summary: 查看文件或目录元信息
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  example: /workspace/app.py
+      responses:
+        "200":
+          description: 文件元信息
+
+  /filesystem.Filesystem/Move:
+    post:
+      tags: [Filesystem]
+      summary: 移动或重命名文件/目录
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source, destination]
+              properties:
+                source:
+                  type: string
+                  example: /workspace/a.py
+                destination:
+                  type: string
+                  example: /workspace/b.py
+      responses:
+        "200":
+          description: 移动成功
+
+  /filesystem.Filesystem/WatchDir:
+    post:
+      tags: [Filesystem]
+      summary: 实时监听目录文件变更（Connect 流式）
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/connect+json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  example: /workspace
+                recursive:
+                  type: boolean
+                  default: true
+      responses:
+        "200":
+          description: 变更事件流
+
+  /filesystem.Filesystem/Remove:
+    post:
+      tags: [Filesystem]
+      summary: 删除文件或目录
+      security:
+        - EnvdTokenAuth: []
+          EnvdUserBasicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  example: /workspace/demo
+      responses:
+        "200":
+          description: 删除成功
+
+  # ==========================================================================
+  # 4. Desktop Control（桌面沙箱：https://9000-{sandboxID}.{domain}）
+  # ==========================================================================
+  /healthz:
+    get:
+      tags: [Desktop Control]
+      summary: 桌面服务健康检查
+      security:
+        - EnvdTokenAuth: []
+      responses:
+        "200":
+          description: 桌面状态
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  display:
+                    type: string
+                    example: ":99"
+                  resolution:
+                    type: string
+                    example: 1280x800
+                  cdp_port:
+                    type: integer
+                    example: 9222
+
+  /screenshot:
+    get:
+      tags: [Desktop Control]
+      summary: 获取桌面截图（PNG）
+      security:
+        - EnvdTokenAuth: []
+      responses:
+        "200":
+          description: PNG 图像
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+
+  /open_url:
+    post:
+      tags: [Desktop Control]
+      summary: 浏览器打开 URL
+      security:
+        - EnvdTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url:
+                  type: string
+                  format: uri
+                  example: https://internal.example.com
+      responses:
+        "200":
+          description: 打开成功
+
+  /click:
+    post:
+      tags: [Desktop Control]
+      summary: 桌面鼠标点击
+      security:
+        - EnvdTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [x, y]
+              properties:
+                x:
+                  type: integer
+                  example: 640
+                y:
+                  type: integer
+                  example: 360
+                button:
+                  type: integer
+                  enum: [1, 2, 3]
+                  default: 1
+                  description: "1=左键，2=中键，3=右键"
+                double:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: 点击成功
+
+  /type:
+    post:
+      tags: [Desktop Control]
+      summary: 键盘输入文本
+      security:
+        - EnvdTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text:
+                  type: string
+                  example: hello
+      responses:
+        "200":
+          description: 输入成功
+
+  /key:
+    post:
+      tags: [Desktop Control]
+      summary: 发送功能键或组合键
+      security:
+        - EnvdTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key]
+              properties:
+                key:
+                  type: string
+                  description: X11 键名，如 Return、Tab、BackSpace、ctrl+l
+                  example: Return
+      responses:
+        "200":
+          description: 发送成功

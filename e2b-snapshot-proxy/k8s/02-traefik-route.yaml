@@ -1,0 +1,20 @@
+# 将 Traefik 上 Host(`api.sandbox.local`) 的控制面流量切流到 e2b-snapshot-proxy
+# 切流命令: kubectl apply -f k8s/02-traefik-route.yaml
+# 1秒回滚: kubectl delete -f k8s/02-traefik-route.yaml
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: e2b-snapshot-proxy
+  namespace: sandbox-system
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`api.sandbox.local`)
+      kind: Rule
+      priority: 20000
+      services:
+        - name: e2b-snapshot-proxy
+          port: 8080
+  tls:
+    secretName: sandbox-manager-tls

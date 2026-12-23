@@ -1,0 +1,18 @@
+# Build artifacts
+dist/
+build/
+*.tar
+*.tar.gz
+*.sha256
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log

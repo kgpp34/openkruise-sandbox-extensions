@@ -1,0 +1,71 @@
+apiVersion: agents.kruise.io/v1alpha1
+kind: SandboxSet
+metadata:
+  name: dev-python-jfs
+  namespace: sandbox-system
+spec:
+  replicas: 2
+  runtimes:
+    - name: agent-runtime
+  template:
+    metadata:
+      labels:
+        app: dev-python-jfs
+    spec:
+      runtimeClassName: kata-dragonball
+      # K8s 1.29+ 原生 Sidecar（initContainer + restartPolicy: Always）：
+      # 先于业务容器启动，确保 /var/run/csi/sockets/csi.juicefs.com/csi.sock 就绪
+      initContainers:
+        - name: csi-sidecar
+          image: your-registry.example.com/sandbox/juicefs-csi-sidecar:v1
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          securityContext:
+            privileged: true
+          env:
+            - name: CSI_ENDPOINT
+              value: /var/run/csi/sockets/csi.juicefs.com/csi.sock
+          volumeMounts:
+            - name: mount-root
+              mountPath: /run/csi/mount-root
+              mountPropagation: Bidirectional
+            - name: juicefs-plugin-dir
+              mountPath: /var/run/csi/sockets/csi.juicefs.com
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+      containers:
+        - name: sandbox
+          image: your-registry.example.com/sandbox/sandbox-cli-python:v1
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 0
+          # 将 csi-sidecar 发布的客户端链接到 OpenKruise 约定的 /mnt/envd/sandbox-runtime-storage
+          command:
+            - /bin/sh
+            - -c
+            - |
+              ln -sf /var/run/csi/sockets/csi.juicefs.com/sandbox-runtime-storage /mnt/envd/sandbox-runtime-storage
+              exec sleep infinity
+          volumeMounts:
+            - name: mount-root
+              mountPath: /run/csi/mount-root
+              mountPropagation: HostToContainer
+            - name: juicefs-plugin-dir
+              mountPath: /var/run/csi/sockets/csi.juicefs.com
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+      volumes:
+        - name: mount-root
+          emptyDir: {}
+        - name: juicefs-plugin-dir
+          emptyDir: {}

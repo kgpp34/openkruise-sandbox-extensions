@@ -1,0 +1,126 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: e2b-snapshot-proxy
+  namespace: sandbox-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: e2b-snapshot-proxy
+  namespace: sandbox-system
+rules:
+  - apiGroups: ["agents.kruise.io"]
+    resources: ["sandboxsets", "sandboxes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: e2b-snapshot-proxy
+  namespace: sandbox-system
+subjects:
+  - kind: ServiceAccount
+    name: e2b-snapshot-proxy
+    namespace: sandbox-system
+roleRef:
+  kind: Role
+  name: e2b-snapshot-proxy
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2b-snapshot-proxy
+  namespace: sandbox-system
+  labels:
+    app: e2b-snapshot-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: e2b-snapshot-proxy
+  template:
+    metadata:
+      labels:
+        app: e2b-snapshot-proxy
+    spec:
+      serviceAccountName: e2b-snapshot-proxy
+      containers:
+        - name: proxy
+          image: your-registry.example.com/sandbox/e2b-snapshot-proxy:v1.1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: LISTEN_ADDR
+              value: ":8080"
+            - name: UPSTREAM_URL
+              value: "http://sandbox-manager.sandbox-system.svc.cluster.local:8080"
+            - name: DATA_GATEWAY_URL
+              value: "http://sandbox-gateway.sandbox-system.svc.cluster.local:7788"
+            - name: E2B_DOMAIN
+              value: "sandbox.local"
+            - name: SANDBOX_NAMESPACE
+              value: "sandbox-system"
+            - name: JUICEFS_ROOT
+              value: "/mnt/jfs"
+            - name: PV_NAME
+              value: "pv-sandbox-jfs"
+            - name: JUICEFS_BIN
+              value: "juicefs"
+            - name: CLONE_MODE
+              value: "juicefs"
+            # 包含 -jfs 的模板创建时若未指定 /workspace，自动分配 /runs/<id> 支持一键快照
+            - name: AUTO_MOUNT_TEMPLATES
+              value: "-jfs"
+            - name: ENVD_SCHEME
+              value: "https"
+            - name: ENVD_INSECURE_TLS
+              value: "true"
+            - name: ENABLE_GUEST_SYNC
+              value: "true"
+          volumeMounts:
+            - name: juicefs-root
+              mountPath: /mnt/jfs
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+      volumes:
+        - name: juicefs-root
+          persistentVolumeClaim:
+            claimName: pvc-sandbox-jfs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: e2b-snapshot-proxy
+  namespace: sandbox-system
+spec:
+  selector:
+    app: e2b-snapshot-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+
